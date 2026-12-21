@@ -73,8 +73,19 @@ impl Ctx {
 
     /// Why the query for `name` from `client` is refused, if it is,
     /// counting it either way and reporting a refusal.
-    pub fn decide(&self, client: IpAddr, name: &str) -> Option<String> {
-        let mac = self.hosts.lock().unwrap().get(&client).cloned();
+    pub fn decide(&self, client: IpAddr, name: &str, tagged: Option<&str>) -> Option<String> {
+        let (client, mac) = {
+            let hosts = self.hosts.lock().unwrap();
+            match tagged {
+                // The device's own address, when the gateway's host table
+                // knows the MAC; else the forwarder's.
+                Some(m) => {
+                    let ip = hosts.iter().find(|(_, v)| v.as_str() == m).map(|(k, _)| *k);
+                    (ip.unwrap_or(client), Some(m.to_string()))
+                }
+                None => (client, hosts.get(&client).cloned()),
+            }
+        };
         let now = gateway::week_minute(gateway::now(), self.offset.load(Ordering::Relaxed));
         let reason = self.current().decide(name, mac.as_deref(), now);
         let row = self.client_row(client, mac.as_deref());

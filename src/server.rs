@@ -25,11 +25,14 @@ pub fn answer(
         // Not a plain query: passed through, so nothing is broken by it.
         return forward(query);
     };
+    // Behind a gateway that forwards its own DNS here, every query comes
+    // from the gateway; the device is the MAC the gateway tagged.
+    let tagged = dns::tagged_mac(query);
     // A refusal is counted and reported by decide.
-    if ctx.decide(client, &name).is_some() {
+    if ctx.decide(client, &name, tagged.as_deref()).is_some() {
         return dns::nxdomain(query);
     }
-    match forward(query) {
+    match forward(&dns::untagged(query)) {
         Some(a) => Some(a),
         None => {
             ctx.count("Failed");
