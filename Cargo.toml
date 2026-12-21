@@ -1,0 +1,19 @@
+[package]
+name = "dns-filter"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "A DNS filter for the home, run on its gateway, with its policy set over USP"
+publish = false
+
+[dependencies]
+usp = { git = "https://github.com/cpecontainers/usp", tag = "v0.4.0" }
+
+# Size first. A gateway's app container can be as small as a few megabytes
+# of disk and memory for everything in it.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
