@@ -42,11 +42,37 @@ pub static SCHEMA: &[Obj] = &[
                 with_default(p("BlockDoH", BOOLEAN, RW), "true"),
                 // The gateway's firewall chain the app writes its DoH rules
                 // to, such as Device.Firewall.Chain.1., and the interface
-                // the home's traffic arrives on. Both empty: no rules.
+                // the home's traffic arrives on. Both empty: no rules. On
+                // RDK-B, which has no TR-181 chains, the chain is
+                // Device.X_Comcast_com_ParentalControl. and needs no
+                // interface: the rules go in as its blocked sites and
+                // services.
                 p("FirewallChain", STRING, RW),
                 p("FirewallSourceInterface", STRING, RW),
+                // The interface the traffic leaves by, such as the WAN's.
+                // Some firmware needs it to apply a rule to forwarded
+                // traffic rather than traffic to the gateway itself.
+                p("FirewallDestinationInterface", STRING, RW),
+                // Where in the chain the rules go: the position of the
+                // first, such as 1 for above the firmware's own accepts.
+                // Empty: at the end, which suits a chain with no
+                // catch-all accept.
+                p("FirewallOrder", UNSIGNED_INT, RW),
                 with_default(p("FirewallStatus", STRING, RO), "Disabled"),
                 with_default(p("FirewallRules", UNSIGNED_INT, RO), "0"),
+                // On prplOS, whose port forward to the app shows every
+                // query as the gateway's: the app asks the gateway's
+                // PacketInterception to show it each query on its way in,
+                // so a rule for one device applies to that device.
+                with_default(p("PacketInterception", BOOLEAN, RW), "false"),
+                with_default(p("PacketInterceptionStatus", STRING, RO), "Disabled"),
+                // Where the app has its own address on the home's network
+                // (OpenWrt): the DHCP pool, such as
+                // Device.DHCPv4.Server.Pool.1., whose DNS server the app
+                // keeps set to its own address, so devices ask it directly
+                // and each is seen as itself. Empty: the pool is left alone.
+                p("DHCPServerPool", STRING, RW),
+                with_default(p("DHCPServerPoolStatus", STRING, RO), "Disabled"),
                 with_default(p("Queries", UNSIGNED_LONG, RO), "0"),
                 with_default(p("Blocked", UNSIGNED_LONG, RO), "0"),
                 with_default(p("Failed", UNSIGNED_LONG, RO), "0"),
@@ -177,6 +203,12 @@ pub fn rules(t: &Tree) -> Result<(), Refusal> {
         }
     }
     for row in &rules {
+        // A rule for a list that is not there would block nothing and say
+        // nothing, so it is refused, and so is deleting a list in use.
+        let list = t.value(row, "List");
+        if !lists.iter().any(|l| t.value(l, "Alias") == list) {
+            return refuse(format!("{row}List"), "the Alias of a List row");
+        }
         let mac = t.value(row, "MACAddress");
         if !mac.is_empty() && !valid_mac(mac) {
             return refuse(
@@ -199,12 +231,20 @@ pub fn rules(t: &Tree) -> Result<(), Refusal> {
             }
         }
     }
+    let pool = t.value(ROOT, "DHCPServerPool");
+    let a_pool = pool.starts_with("Device.DHCPv4.Server.Pool.") && pool.ends_with('.');
+    if !pool.is_empty() && !a_pool {
+        return refuse(
+            format!("{ROOT}DHCPServerPool"),
+            "a pool's path, Device.DHCPv4.Server.Pool.{i}.",
+        );
+    }
     let chain = t.value(ROOT, "FirewallChain");
     let a_chain = chain.starts_with("Device.Firewall.Chain.") && chain.ends_with('.');
-    if !chain.is_empty() && !a_chain {
+    if !chain.is_empty() && !a_chain && chain != crate::gateway::PARENTAL_CONTROL {
         return refuse(
             format!("{ROOT}FirewallChain"),
-            "a chain's path, Device.Firewall.Chain.{i}.",
+            "a chain's path, Device.Firewall.Chain.{i}., or Device.X_Comcast_com_ParentalControl.",
         );
     }
     Ok(())
@@ -239,6 +279,12 @@ mod tests {
     #[test]
     fn a_rule_with_half_a_window_is_refused_whole() {
         let mut t = tree();
+        add(
+            &mut t,
+            LISTS,
+            &[("Alias", "games"), ("Domains", "fortnite.com")],
+        )
+        .unwrap();
         assert!(add(&mut t, RULES, &[("List", "games"), ("StartTime", "21:00")]).is_err());
         assert!(t.rows(RULES).is_empty());
         assert!(add(
@@ -254,6 +300,21 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_names_a_list_that_is_there() {
+        let mut t = tree();
+        let path = format!("{LISTS}[Alias==\"games\"]");
+        assert!(add(&mut t, RULES, &[("List", path.as_str())]).is_err());
+        add(
+            &mut t,
+            LISTS,
+            &[("Alias", "games"), ("Domains", "fortnite.com")],
+        )
+        .unwrap();
+        assert!(add(&mut t, RULES, &[("List", "games")]).is_ok());
+        assert!(t.rows(RULES).len() == 1);
+    }
+
+    #[test]
     fn a_list_holds_domain_names_only() {
         let mut t = tree();
         assert!(add(&mut t, LISTS, &[("Domains", "example.com, bad name.com")]).is_err());
@@ -266,7 +327,14 @@ mod tests {
     #[test]
     fn a_rule_names_a_device_by_its_mac() {
         let mut t = tree();
-        assert!(add(&mut t, RULES, &[("MACAddress", "02:00:00:00:00:0g")]).is_err());
-        assert!(add(&mut t, RULES, &[("MACAddress", "02:00:00:00:00:0a")]).is_ok());
+        add(
+            &mut t,
+            LISTS,
+            &[("Alias", "games"), ("Domains", "fortnite.com")],
+        )
+        .unwrap();
+        let rule = |mac| [("List", "games"), ("MACAddress", mac)];
+        assert!(add(&mut t, RULES, &rule("02:00:00:00:00:0g")).is_err());
+        assert!(add(&mut t, RULES, &rule("02:00:00:00:00:0a")).is_ok());
     }
 }

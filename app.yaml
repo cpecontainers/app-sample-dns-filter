@@ -23,12 +23,19 @@ spec:
     binaryBytesMax: 1000000
     memoryBytesMax: 8388608
     processes: 1
-    persistentWrites: none
+    # The settings a Controller wrote, rewritten on each change.
+    persistentWrites: settings
   requires:
     # required: the app does nothing useful without it.
     # optional: one feature is unavailable without it, named in "without".
+    # One of the two: devices ask the app directly, or the gateway's own
+    # DNS hands their queries to it.
     - feature: lan-listen
-      level: required
+      level: optional
+      without: The gateway's DNS has to forward to the app (dns-forwarding).
+    - feature: dns-forwarding
+      level: optional
+      without: Devices have to be given the app's address as their DNS server (lan-listen).
     - feature: usp-broker
       level: required
     - feature: usp-broker-agent-socket
@@ -40,3 +47,6 @@ spec:
     - feature: firewall-rules
       level: optional
       without: A device with a DNS over HTTPS resolver's address built in gets past the filter.
+    - feature: persistent-storage
+      level: optional
+      without: The Controller writes the settings again after the app is updated.

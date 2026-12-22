@@ -1,0 +1,109 @@
+# Where dns-filter has been run, one record per firmware build.
+# The cpecontainers catalogue reads this file from the default branch.
+apiVersion: cpecontainers.io/v1alpha1
+kind: CompatibilityRecords
+records:
+  - appVersion: 0.1.0
+    date: 2026-12-22
+    firmware:
+      name: prplOS
+      version: 5.2.1
+      build: r0+32319-24d86c7a82
+      architecture: x86-64
+      target: emulated
+    executionEnvironment: generic (lxc:5.0.3)
+    evidence:
+      tier: reproduced
+      harness: https://github.com/ispx-limited/cpe-labs
+      procedure: https://github.com/cpecontainers/app-template/blob/main/docs/testing.md
+    # Partial: per-device rules need a change to prplOS's packet
+    # interception, below; everything else ran on the released firmware.
+    result: partial
+    measured:
+      memoryBytes: 756000
+    checks:
+      - name: install
+        result: pass
+        note: Installed by InstallDU() with a port forward of the gateway's port 53 to the app's 5353, as LXC keeps no capabilities and the app cannot bind 53.
+      - name: usp-service
+        result: pass
+        note: Get, Set, Add and Delete of lists and rules through the ACS, and Blocked! events on the device's timeline.
+      - name: household-filtering
+        result: pass
+      - name: per-device-filtering
+        result: partial
+        note: The port forward rewrites the sender to the gateway's address. PacketInterception shows the app each query before that, with the device's MAC, but creates its socket with the process umask, so an app in an unprivileged container cannot connect. With a Mode for the socket added to packet-interception v0.11.1 it worked; the change is offered to prpl.
+      - name: firewall-doh
+        result: pass
+        note: 17 rules in one message to a Device.Firewall.Chain the operator made and pointed LAN traffic through with Policy ReverseChain. Resolver addresses and TCP 853 dropped, other traffic passed.
+      - name: update
+        result: fail
+        note: DeploymentUnit.Update() replaced the image but the container came back with no network; uninstall and install again restored it.
+  - appVersion: 0.1.0
+    date: 2026-12-22
+    firmware:
+      name: OpenWrt
+      version: 24.10.8
+      build: r29233-443ec4032a, iopsys feed df9cd368
+      architecture: x86-64
+      target: emulated
+    executionEnvironment: crun (swmodd)
+    evidence:
+      tier: reproduced
+      harness: https://github.com/ispx-limited/cpe-labs
+      procedure: https://github.com/cpecontainers/app-template/blob/main/docs/testing.md
+    result: pass
+    measured:
+      memoryBytes: 788000
+    checks:
+      - name: install
+        result: pass
+        note: The container gets an address on the LAN bridge and binds 53 itself.
+      - name: usp-service
+        result: pass
+        note: Get, Set, Add and Delete through the ACS, and Blocked! events.
+      - name: per-device-filtering
+        result: pass
+        note: The app keeps Device.DHCPv4.Server.Pool.1.DNSServers set to its own address, so devices ask it directly.
+      - name: firewall-doh
+        result: pass
+        note: 17 rules in one message to Device.Firewall.Chain.1, one firewall reload of 8.0s; sent a row a message the same rules took 36 reloads.
+      - name: settings-kept
+        result: pass
+        note: Lists, rules and settings came back after the container restarted.
+      - name: uninstall
+        result: pass
+        note: The app handed the DHCP pool back to the gateway and removed its rules. Needed two cpe-labs harness fixes to swmodd's runner, which killed the container at once on a stop.
+      - name: update
+        result: fail
+        note: No DeploymentUnit.Update() in this firmware's data model; uninstall and install again.
+  - appVersion: 0.1.0
+    date: 2026-12-22
+    firmware:
+      name: RDK-B
+      version: 2026Q1
+      build: rdk-generic-broadband-image-armefi64 20261210003214
+      architecture: aarch64
+      target: emulated
+    executionEnvironment: Dobby (dsm)
+    evidence:
+      tier: reproduced
+      harness: https://github.com/ispx-limited/cpe-labs
+      procedure: https://github.com/cpecontainers/app-template/blob/main/docs/testing.md
+    result: partial
+    checks:
+      - name: install
+        result: pass
+        note: An OCI bundle for Dobby, with its own address on Dobby's subnet. The firewall's rebuilds dropped Dobby's rules until they were also given to it through its own rule pools.
+      - name: usp-service
+        result: pass
+        note: Get, Set, Add and Delete through the ACS, and Blocked! events.
+      - name: per-device-filtering
+        result: pass
+        note: XDNS sends the home's queries to the app with each device's MAC. Needs XDNS_ENABLE in the board's device.properties, and Device.DeviceInfo.X_RDKCENTRAL-COM_RFC.Feature.AvoidUnNecesaryXDNSretries.Enable, set after X_RDKCENTRAL-COM_EnableXDNS (it is refused before), without which dnsmasq 2.93 forwards to its usual servers.
+      - name: firewall-doh
+        result: partial
+        note: No Device.Firewall chains. The rules go in as Device.X_Comcast_com_ParentalControl blocked sites and services, which the shipped USP agent config does not expose; it does once the tables are listed. A refused row cannot be deleted afterwards, by anyone, until a fix to the parental control code.
+      - name: update
+        result: fail
+        note: dsm does not implement DeploymentUnit.Update(); the request is never answered.

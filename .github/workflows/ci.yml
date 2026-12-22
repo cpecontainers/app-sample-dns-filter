@@ -49,6 +49,6 @@ jobs:
           done
       - name: RDK-B bundles
         run: |
-          rdkb/bundle.sh out/app-aarch64-unknown-linux-musl arm64 app-rdkb-arm64.tar
-          rdkb/bundle.sh out/app-armv7-unknown-linux-musleabihf arm app-rdkb-armv7.tar
-          tar -tvf app-rdkb-arm64.tar
+          rdkb/bundle.sh out/dns-filter-aarch64-unknown-linux-musl arm64 dns-filter-rdkb-arm64.tar
+          rdkb/bundle.sh out/dns-filter-armv7-unknown-linux-musleabihf arm dns-filter-rdkb-armv7.tar
+          tar -tvf dns-filter-rdkb-arm64.tar
