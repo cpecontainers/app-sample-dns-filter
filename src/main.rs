@@ -18,6 +18,7 @@
 mod dns;
 mod doh;
 mod gateway;
+mod intercept;
 mod policy;
 mod schema;
 mod server;
@@ -31,7 +32,11 @@ use std::time::{Duration, Instant};
 use usp::tree::Tree;
 
 const CLIENT_ENDPOINT: &str = "os::dns-filter-client";
-const GATEWAY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one request to the gateway may take. The slowest seen is
+/// the iopsys stack adding the whole rule list, 8 s, which is its
+/// firewall rebuild; one arriving during another rebuild waits for that
+/// too.
+const GATEWAY_TIMEOUT: Duration = Duration::from_secs(30);
 const REFRESH: Duration = Duration::from_secs(30);
 const FIREWALL_REFRESH: Duration = Duration::from_secs(300);
 
@@ -46,6 +51,7 @@ pub struct Ctx {
     clients: Mutex<HashMap<IpAddr, String>>,
     emit: Emit,
     pub in_flight: AtomicUsize,
+    seen: Arc<Mutex<intercept::Seen>>,
 }
 
 impl Ctx {
@@ -65,6 +71,13 @@ impl Ctx {
     fn bump(t: &mut Tree, object: &str, name: &'static str) {
         let n: u64 = t.value(object, name).parse().unwrap_or(0);
         t.set(object, name, (n + 1).to_string());
+    }
+
+    /// Who sent this query into the gateway, when its packet interception
+    /// showed it to the app.
+    pub fn intercepted(&self, query: &[u8], name: &str) -> Option<intercept::Sender> {
+        let id = u16::from_be_bytes(query.get(..2)?.try_into().ok()?);
+        self.seen.lock().unwrap().take(id, name)
     }
 
     pub fn count(&self, name: &'static str) {
@@ -178,35 +191,72 @@ fn upstream(written: &str) -> Option<SocketAddr> {
     })
 }
 
-/// The firewall rules wanted now: the chain and source interface, when
-/// DoH blocking is on and both are written.
-fn firewall_target(t: &Tree) -> Option<(String, String)> {
+/// The firewall rules wanted now, when DoH blocking is on: in a TR-181
+/// chain from the LAN interface, or in RDK-B's parental control, which
+/// applies to the LAN by itself.
+fn firewall_target(t: &Tree) -> Option<Target> {
     let on = matches!(t.value(ROOT, "BlockDoH"), "true" | "1");
     let chain = t.value(ROOT, "FirewallChain");
     let source = t.value(ROOT, "FirewallSourceInterface");
-    (on && !chain.is_empty() && !source.is_empty()).then(|| (chain.to_string(), source.to_string()))
+    let parental = chain == gateway::PARENTAL_CONTROL;
+    (on && !chain.is_empty() && (parental || !source.is_empty())).then(|| Target {
+        chain: chain.to_string(),
+        source: source.to_string(),
+        destination: t.value(ROOT, "FirewallDestinationInterface").to_string(),
+        order: t.value(ROOT, "FirewallOrder").parse().ok(),
+    })
+}
+
+/// Where the app's firewall rules go and what they match.
+#[derive(Clone, PartialEq)]
+struct Target {
+    chain: String,
+    source: String,
+    destination: String,
+    order: Option<u32>,
 }
 
 /// Brings the gateway's firewall to `want`, removing the app's rules
 /// from a chain it no longer uses. Returns the status to publish.
 fn apply_firewall(
     g: &mut usp::client::Client,
-    applied: &Option<(String, String)>,
-    want: &Option<(String, String)>,
+    applied: &Option<Target>,
+    want: &Option<Target>,
 ) -> (String, usize) {
-    if let Some((old, _)) = applied {
-        if want.as_ref().map(|w| &w.0) != Some(old) {
-            for e in gateway::clear(g, old).errors {
+    // A rule is kept by its alias, so one written for another chain or
+    // other interfaces is removed rather than left as it was.
+    if let Some(old) = applied {
+        if want.as_ref() != Some(old) {
+            let cleared = if old.chain == gateway::PARENTAL_CONTROL {
+                gateway::reconcile_parental_control(g, &[])
+            } else {
+                gateway::clear(g, &old.chain)
+            };
+            for e in cleared.errors {
                 eprintln!("dns-filter: firewall: {e}");
             }
         }
     }
-    let Some((chain, source)) = want else {
+    let Some(t) = want else {
         return ("Disabled".to_string(), 0);
     };
-    let out = gateway::reconcile(g, chain, source, &gateway::wanted_rules());
+    let started = Instant::now();
+    let wanted = gateway::wanted_rules();
+    let out = if t.chain == gateway::PARENTAL_CONTROL {
+        gateway::reconcile_parental_control(g, &wanted)
+    } else {
+        gateway::reconcile(g, &t.chain, &t.source, &t.destination, t.order, &wanted)
+    };
     for e in &out.errors {
         eprintln!("dns-filter: firewall: {e}");
+    }
+    if out.added + out.removed > 0 {
+        eprintln!(
+            "dns-filter: firewall: {} rules added, {} removed in {:.1}s",
+            out.added,
+            out.removed,
+            started.elapsed().as_secs_f32()
+        );
     }
     let status = match out.errors.first() {
         None => "Applied".to_string(),
@@ -217,8 +267,11 @@ fn apply_firewall(
 
 /// What the app keeps in step with the gateway, every REFRESH: the
 /// home's devices, the local clock, the upstream, and its firewall rules.
-fn gateway_loop(ctx: Arc<Ctx>, socket: Option<String>) {
-    let mut applied: Option<(String, String)> = None;
+fn gateway_loop(ctx: Arc<Ctx>, socket: Option<String>, listen: SocketAddr) {
+    let mut applied: Option<Target> = None;
+    let mut intercepting = false;
+    let mut pool_applied = String::new();
+    let mut reader = false;
     let mut last_firewall: Option<Instant> = None;
     loop {
         let (written_upstream, want) = {
@@ -235,6 +288,25 @@ fn gateway_loop(ctx: Arc<Ctx>, socket: Option<String>) {
         let mut hosts = gateway::arp();
         match usp::client::Client::connect(socket.as_deref(), CLIENT_ENDPOINT, GATEWAY_TIMEOUT) {
             Ok(mut g) => {
+                // Unless the Controller or the installer named an upstream,
+                // the app asks the gateway's own resolvers.
+                let named =
+                    parse_addr(&written_upstream).is_some() || env("DNS_FILTER_UPSTREAM").is_some();
+                if !named {
+                    match gateway::resolvers(&mut g) {
+                        Ok(r) => {
+                            if let Some(ip) = r.first() {
+                                let u = SocketAddr::new(*ip, 53);
+                                *ctx.upstream.lock().unwrap() = u;
+                                ctx.tree
+                                    .lock()
+                                    .unwrap()
+                                    .set(ROOT, "ActiveUpstream", u.to_string());
+                            }
+                        }
+                        Err(e) => eprintln!("dns-filter: Device.DNS: {e}"),
+                    }
+                }
                 match gateway::hosts(&mut g) {
                     Ok(h) => hosts.extend(h),
                     Err(e) => eprintln!("dns-filter: Device.Hosts: {e}"),
@@ -249,6 +321,62 @@ fn gateway_loop(ctx: Arc<Ctx>, socket: Option<String>) {
                         .lock()
                         .unwrap()
                         .set(ROOT, "LocalTimeOffset", o.to_string());
+                }
+                let want_pi = matches!(
+                    ctx.tree.lock().unwrap().value(ROOT, "PacketInterception"),
+                    "true" | "1"
+                );
+                if want_pi || intercepting {
+                    let own = want_pi.then(|| own_address(listen)).flatten();
+                    let status =
+                        match gateway::reconcile_interception(&mut g, own, &intercept_uri()) {
+                            Ok(true) => "Applied".to_string(),
+                            Ok(false) => "Disabled".to_string(),
+                            Err(e) => {
+                                eprintln!("dns-filter: packet interception: {e}");
+                                format!("Error: {e}")
+                            }
+                        };
+                    intercepting = status == "Applied";
+                    ctx.tree
+                        .lock()
+                        .unwrap()
+                        .set(ROOT, "PacketInterceptionStatus", status);
+                    if intercepting && !reader {
+                        reader = true;
+                        let seen = ctx.seen.clone();
+                        let path = intercept_socket();
+                        std::thread::spawn(move || intercept::run(path, seen));
+                    }
+                }
+                let pool = ctx
+                    .tree
+                    .lock()
+                    .unwrap()
+                    .value(ROOT, "DHCPServerPool")
+                    .to_string();
+                if pool != pool_applied || !pool.is_empty() {
+                    // A pool no longer named goes back to the gateway.
+                    if !pool_applied.is_empty() && pool_applied != pool {
+                        if let Err(e) = gateway::reconcile_pool(&mut g, &pool_applied, None) {
+                            eprintln!("dns-filter: {pool_applied}: {e}");
+                        }
+                    }
+                    let status = if pool.is_empty() {
+                        "Disabled".to_string()
+                    } else {
+                        let own = own_address(listen).map(|a| a.ip());
+                        match gateway::reconcile_pool(&mut g, &pool, own) {
+                            Ok(true) => "Applied".to_string(),
+                            Ok(false) => "Error: the app has no address of its own".to_string(),
+                            Err(e) => format!("Error: {e}"),
+                        }
+                    };
+                    pool_applied = pool;
+                    ctx.tree
+                        .lock()
+                        .unwrap()
+                        .set(ROOT, "DHCPServerPoolStatus", status);
                 }
                 let due = last_firewall.is_none_or(|t| t.elapsed() >= FIREWALL_REFRESH);
                 if want != applied || due {
@@ -267,6 +395,69 @@ fn gateway_loop(ctx: Arc<Ctx>, socket: Option<String>) {
     }
 }
 
+/// Waits for a stop signal, then gives back what the app took on the
+/// gateway before exiting. The DHCP pool matters most: devices told to
+/// ask the app would otherwise be left asking nothing. The firewall and
+/// packet interception rows go too, as for an uninstall, which is what a
+/// stop usually is; a restart puts them back.
+fn stop_on_signal(ctx: Arc<Ctx>, socket: Option<String>) {
+    usp::stop::watch();
+    while !usp::stop::requested() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    eprintln!("dns-filter: stopping");
+    let (pool, firewall, intercepting) = {
+        let t = ctx.tree.lock().unwrap();
+        (
+            t.value(ROOT, "DHCPServerPool").to_string(),
+            firewall_target(&t),
+            matches!(t.value(ROOT, "PacketInterception"), "true" | "1"),
+        )
+    };
+    if let Ok(mut g) =
+        usp::client::Client::connect(socket.as_deref(), CLIENT_ENDPOINT, GATEWAY_TIMEOUT)
+    {
+        if !pool.is_empty() {
+            if let Err(e) = gateway::reconcile_pool(&mut g, &pool, None) {
+                eprintln!("dns-filter: {pool}: {e}");
+            }
+        }
+        if intercepting {
+            if let Err(e) = gateway::reconcile_interception(&mut g, None, &intercept_uri()) {
+                eprintln!("dns-filter: packet interception: {e}");
+            }
+        }
+        if firewall.is_some() && env("DNS_FILTER_KEEP_FIREWALL_ON_STOP").is_none() {
+            apply_firewall(&mut g, &firewall, &None);
+        }
+    }
+    std::process::exit(0);
+}
+
+/// The packet interception socket, as the app reaches it and as the
+/// gateway names it: the gateway's /var/run/usp is the app's /run/usp.
+fn intercept_socket() -> String {
+    env("DNS_FILTER_INTERCEPT_SOCKET").unwrap_or_else(|| "/run/usp/dns-filter-pi.sock".into())
+}
+
+fn intercept_uri() -> String {
+    env("DNS_FILTER_INTERCEPT_URI").unwrap_or_else(|| "/var/run/usp/dns-filter-pi.sock".into())
+}
+
+/// The address the gateway forwards queries to: the app's own address
+/// on its route out, and the port it listens on.
+fn own_address(listen: SocketAddr) -> Option<SocketAddr> {
+    if !listen.ip().is_unspecified() {
+        return Some(listen);
+    }
+    let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("192.0.2.1:9").ok()?;
+    Some(SocketAddr::new(
+        probe.local_addr().ok()?.ip(),
+        listen.port(),
+    ))
+}
+
 fn main() {
     let listen = env("DNS_FILTER_LISTEN").unwrap_or_else(|| "0.0.0.0:53".to_string());
     let Ok(listen) = listen.parse::<SocketAddr>() else {
@@ -281,7 +472,18 @@ fn main() {
         }
     };
 
-    let tree = Arc::new(Mutex::new(Tree::new(schema::SCHEMA).rules(schema::rules)));
+    // What the Controller set, kept across restarts. On a platform that
+    // replaces the container on an update, the installer points this at
+    // storage that outlives it.
+    let state = env("DNS_FILTER_STATE").unwrap_or_else(|| "/var/lib/dns-filter/settings".into());
+    if let Some(dir) = std::path::Path::new(&state).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tree = Arc::new(Mutex::new(
+        Tree::new(schema::SCHEMA)
+            .rules(schema::rules)
+            .persist(&state),
+    ));
     let service = usp::service::start_tree(
         "os::dns-filter",
         ROOT,
@@ -300,12 +502,15 @@ fn main() {
         clients: Mutex::new(HashMap::new()),
         emit,
         in_flight: AtomicUsize::new(0),
+        seen: Arc::new(Mutex::new(intercept::Seen::default())),
     });
     eprintln!("dns-filter: listening on {listen}, upstream {first}");
 
     let socket = env("DNS_FILTER_CLIENT_SOCKET");
+    let (c, sock) = (ctx.clone(), socket.clone());
+    std::thread::spawn(move || stop_on_signal(c, sock));
     let g = ctx.clone();
-    std::thread::spawn(move || gateway_loop(g, socket));
+    std::thread::spawn(move || gateway_loop(g, socket, listen));
     let c = ctx.clone();
     std::thread::spawn(move || server::tcp(c, tcp));
     server::udp(ctx, udp);
@@ -331,6 +536,7 @@ mod tests {
             clients: Mutex::new(HashMap::new()),
             emit: Box::new(|_| {}),
             in_flight: AtomicUsize::new(0),
+            seen: Arc::new(Mutex::new(intercept::Seen::default())),
         }
     }
 
@@ -351,9 +557,9 @@ mod tests {
         let c = ctx();
         let client: IpAddr = "192.168.1.20".parse().unwrap();
         let q = dns::query(2, "example.com");
-        let a = server::answer(&c, client, &q, |q| Some(q.to_vec())).unwrap();
+        let a = server::answer(&c, client, &q, |q| Ok(q.to_vec())).unwrap();
         assert_eq!(a, q);
-        let a = server::answer(&c, client, &q, |_| None).unwrap();
+        let a = server::answer(&c, client, &q, |_| Err("down".to_string())).unwrap();
         assert_eq!(a[3] & 0x0f, 2);
         assert_eq!(c.tree.lock().unwrap().value(ROOT, "Failed"), "1");
     }

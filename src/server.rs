@@ -9,7 +9,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the last try waits, and how long a TCP exchange may take.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
 /// Queries answered at once. A home sends a few a second; a flood past
 /// this is dropped rather than spending the gateway's memory on threads.
 const IN_FLIGHT: usize = 64;
@@ -19,56 +20,105 @@ pub fn answer(
     ctx: &Ctx,
     client: IpAddr,
     query: &[u8],
-    forward: impl Fn(&[u8]) -> Option<Vec<u8>>,
+    forward: impl Fn(&[u8]) -> Result<Vec<u8>, String>,
 ) -> Option<Vec<u8>> {
     let Some(name) = dns::question(query) else {
         // Not a plain query: passed through, so nothing is broken by it.
-        return forward(query);
+        return forward(query).ok();
     };
     // Behind a gateway that forwards its own DNS here, every query comes
-    // from the gateway; the device is the MAC the gateway tagged.
-    let tagged = dns::tagged_mac(query);
+    // from the gateway; the device is the MAC the gateway tagged, or the
+    // sender the gateway's packet interception showed on the way in.
+    let (client, tagged) = match dns::tagged_mac(query) {
+        Some(m) => (client, Some(m)),
+        None => match ctx.intercepted(query, &name) {
+            Some(s) => (s.address, s.mac),
+            None => (client, None),
+        },
+    };
     // A refusal is counted and reported by decide.
     if ctx.decide(client, &name, tagged.as_deref()).is_some() {
         return dns::nxdomain(query);
     }
     match forward(&dns::untagged(query)) {
-        Some(a) => Some(a),
-        None => {
+        Ok(a) => Some(a),
+        Err(e) => {
+            eprintln!("dns-filter: upstream {} for {name}: {e}", ctx.upstream());
             ctx.count("Failed");
             dns::servfail(query)
         }
     }
 }
 
-fn forward_udp(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+/// When the query is sent again while no answer has come, from its
+/// first sending: a lost datagram is answered a second later rather than
+/// failed, the way a stub resolver retries. A device waits about five
+/// seconds for its own answer, so the last try leaves time for one.
+const RETRIES: [Duration; 3] = [
+    Duration::from_millis(0),
+    Duration::from_millis(1000),
+    Duration::from_millis(2500),
+];
+
+fn forward_udp(upstream: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
     let local: SocketAddr = if upstream.is_ipv4() {
-        "0.0.0.0:0".parse().ok()?
+        ([0, 0, 0, 0], 0).into()
     } else {
-        "[::]:0".parse().ok()?
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let s = UdpSocket::bind(local).ok()?;
-    s.set_read_timeout(Some(UPSTREAM_TIMEOUT)).ok()?;
-    s.connect(upstream).ok()?;
-    s.send(query).ok()?;
+    let s = UdpSocket::bind(local).map_err(|e| format!("bind: {e}"))?;
+    s.connect(upstream).map_err(|e| format!("connect: {e}"))?;
+    let start = std::time::Instant::now();
     let mut buf = vec![0u8; 4096];
-    loop {
-        let n = s.recv(&mut buf).ok()?;
-        // Only the answer to this query: same ID.
-        if n >= 2 && buf[..2] == query[..2] {
-            buf.truncate(n);
-            return Some(buf);
+    let mut last = String::from("no answer");
+    for (i, at) in RETRIES.iter().enumerate() {
+        let until = RETRIES
+            .get(i + 1)
+            .copied()
+            .unwrap_or(UPSTREAM_TIMEOUT + *at);
+        if start.elapsed() < *at {
+            std::thread::sleep(*at - start.elapsed());
+        }
+        if let Err(e) = s.send(query) {
+            last = format!("send: {e}");
+            continue;
+        }
+        while let Some(left) = until.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) {
+            s.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+            match s.recv(&mut buf) {
+                // Only the answer to this query: same ID.
+                Ok(n) if n >= 2 && buf[..2] == query[..2] => {
+                    buf.truncate(n);
+                    return Ok(buf);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    last = format!("receive: {e}");
+                    break;
+                }
+            }
         }
     }
+    Err(format!(
+        "{last}, {} tries in {:.1}s",
+        RETRIES.len(),
+        start.elapsed().as_secs_f32()
+    ))
 }
 
-fn forward_tcp(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
-    let mut s = TcpStream::connect_timeout(&upstream, UPSTREAM_TIMEOUT).ok()?;
-    s.set_read_timeout(Some(UPSTREAM_TIMEOUT)).ok()?;
-    s.set_write_timeout(Some(UPSTREAM_TIMEOUT)).ok()?;
-    s.write_all(&(query.len() as u16).to_be_bytes()).ok()?;
-    s.write_all(query).ok()?;
-    read_framed(&mut s)
+fn forward_tcp(upstream: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+    fn e(what: &'static str) -> impl Fn(std::io::Error) -> String {
+        move |err| format!("{what}: {err}")
+    }
+    let mut s = TcpStream::connect_timeout(&upstream, UPSTREAM_TIMEOUT).map_err(e("connect"))?;
+    s.set_read_timeout(Some(UPSTREAM_TIMEOUT))
+        .map_err(e("timeout"))?;
+    s.set_write_timeout(Some(UPSTREAM_TIMEOUT))
+        .map_err(e("timeout"))?;
+    s.write_all(&(query.len() as u16).to_be_bytes())
+        .map_err(e("send"))?;
+    s.write_all(query).map_err(e("send"))?;
+    read_framed(&mut s).ok_or_else(|| "no answer".to_string())
 }
 
 fn read_framed(s: &mut TcpStream) -> Option<Vec<u8>> {
@@ -127,5 +177,27 @@ pub fn tcp(ctx: Arc<Ctx>, listener: TcpListener) {
             }
             ctx.in_flight.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_query_is_sent_again_and_answered() {
+        let up = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = up.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            // The first copy is lost; the second is answered.
+            up.recv_from(&mut buf).unwrap();
+            let (n, from) = up.recv_from(&mut buf).unwrap();
+            up.send_to(&buf[..n], from).unwrap();
+        });
+        let query = [0x12, 0x34, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let started = std::time::Instant::now();
+        assert_eq!(forward_udp(addr, &query).as_deref(), Ok(&query[..]));
+        assert!(started.elapsed() >= Duration::from_millis(900));
     }
 }

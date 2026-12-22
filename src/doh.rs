@@ -62,6 +62,18 @@ pub const RESOLVER_ADDRESSES: &[&str] = &[
     "2620:fe::9",
 ];
 
+/// The resolver hostname each IPv6 address above is published for, for
+/// a firewall that takes a name where it will not take an IPv6 address
+/// (RDK-B's blocked sites) and drops every address the name resolves to.
+pub const IPV6_HOSTS: &[(&str, &str)] = &[
+    ("2001:4860:4860::8888", "dns.google"),
+    ("2001:4860:4860::8844", "dns.google"),
+    ("2606:4700:4700::1111", "one.one.one.one"),
+    ("2606:4700:4700::1001", "one.one.one.one"),
+    ("2620:fe::fe", "dns.quad9.net"),
+    ("2620:fe::9", "dns.quad9.net"),
+];
+
 /// Why a name is refused, if it is one of the above.
 pub fn refused(name: &str) -> Option<&'static str> {
     if CANARY_NAMES.iter().any(|c| crate::dns::within(name, c)) {
@@ -88,6 +100,15 @@ mod tests {
         );
         assert_eq!(super::refused("google.com"), None);
         assert_eq!(super::refused("www.cloudflare.com"), None);
+    }
+
+    #[test]
+    fn every_ipv6_address_has_its_hostname() {
+        for a in super::RESOLVER_ADDRESSES.iter().filter(|a| a.contains(':')) {
+            let host = super::IPV6_HOSTS.iter().find(|(x, _)| x == a);
+            assert!(host.is_some(), "{a}");
+            assert_eq!(super::refused(host.unwrap().1), Some("DoH resolver"));
+        }
     }
 
     #[test]
