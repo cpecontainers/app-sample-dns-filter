@@ -19,6 +19,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # The catalogue shows no records at all when one of them breaks a rule.
+      - run: python3 scripts/check-compatibility.py
 
   mips64:
     runs-on: ubuntu-latest
