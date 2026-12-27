@@ -24,7 +24,7 @@ records:
     checks:
       - name: install
         result: pass
-        note: Installed by InstallDU() from the image's per-architecture tag (0.1.0-amd64), since the puller asks only for Docker manifest types and a multi-architecture OCI index answers none, with a port forward of the gateway's port 53 to the app's 5353, as LXC keeps no capabilities and the app cannot bind 53.
+        note: Installed from the per-architecture tag (0.1.0-amd64), as the puller cannot read a multi-architecture index. The gateway's port 53 is forwarded to the app's 5353, as an app here has no capability to bind 53.
       - name: usp-service
         result: pass
         note: Get, Set, Add and Delete of lists and rules through the ACS, and Blocked! events on the device's timeline.
@@ -32,7 +32,7 @@ records:
         result: pass
       - name: per-device-filtering
         result: pass
-        note: The port forward rewrites the sender to the gateway's address. PacketInterception shows the app each query before that, with the device's MAC. The released plugin creates its socket with the process umask, so an app in an unprivileged container cannot connect; the cpe-labs harness builds packet-interception v0.11.1 with a Mode for the socket, and with it the device was told apart.
+        note: The port forward hides the sender, so PacketInterception shows the app each query with the device's MAC. The released plugin's socket refuses an unprivileged container. It worked with the cpe-labs patch that gives the socket a Mode.
       - name: firewall-doh
         result: pass
         note: 17 rules in one message to a Device.Firewall.Chain the operator made and pointed LAN traffic through with Policy ReverseChain. Resolver addresses and TCP 853 dropped, other traffic passed.
@@ -82,7 +82,7 @@ records:
     firmware:
       name: RDK-B
       version: 2026Q1
-      build: rdk-generic-broadband-image-armefi64 20261222040107, cpe-labs patches to dsm, PandM and usp-pa
+      build: rdk-generic-broadband-image-armefi64 20261222040107, cpe-labs patches
       architecture: aarch64
       target: emulated
     executionEnvironment: Dobby (dsm)
@@ -100,10 +100,10 @@ records:
         note: Get, Set, Add and Delete through the ACS, and Blocked! events.
       - name: per-device-filtering
         result: pass
-        note: XDNS sends the home's queries to the app with each device's MAC. Needs XDNS_ENABLE in the board's device.properties, and Device.DeviceInfo.X_RDKCENTRAL-COM_RFC.Feature.AvoidUnNecesaryXDNSretries.Enable, set after X_RDKCENTRAL-COM_EnableXDNS (it is refused before), without which dnsmasq 2.93 forwards to its usual servers.
+        note: XDNS sends the app each query with the device's MAC. Needs XDNS_ENABLE in device.properties, then X_RDKCENTRAL-COM_EnableXDNS, then the RFC feature AvoidUnNecesaryXDNSretries, which is refused before it.
       - name: firewall-doh
         result: pass
-        note: No Device.Firewall chains. The rules go in as Device.X_Comcast_com_ParentalControl blocked sites and services, which the shipped USP agent config does not expose until the tables are listed. Without a fix to PandM a refused row could not be deleted afterwards, by anyone.
+        note: No Device.Firewall chains, so the rules are parental control blocked sites and services. The shipped USP agent does not expose those tables, and a refused row could not be deleted. Both needed a cpe-labs patch.
       - name: update
         result: pass
         note: dsm does not implement DeploymentUnit.Update() as shipped; with the cpe-labs patch it installed the new URL and the app came back as a new deployment unit.
